@@ -1,0 +1,17 @@
+{
+  "name": "local-object-store",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本机 HTTP 对象存储：分段上传、版本保留、配额管控、崩溃恢复",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "tsx src/index.ts",
+    "test": "tsc --noEmit && tsx --test --test-force-exit test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
