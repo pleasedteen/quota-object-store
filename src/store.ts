@@ -27,9 +27,15 @@ import {
 } from './errors.js';
 import { Quota, QuotaExhausted, type QuotaSnapshot } from './quota.js';
 import {
+  defineOwn,
+  deleteOwn,
   emptyManifest,
   encodeName,
+  normalizeManifest,
+  objectDirKey,
+  ownValue,
   type Manifest,
+  type ObjectEntry,
   type SegmentMeta,
   type UploadEntry,
   type VersionEntry,
@@ -140,12 +146,41 @@ export class Store {
     return join(this.uploadDir(id), DATA_FILE);
   }
 
-  private objectDir(name: string): string {
-    return join(this.objectsRoot, encodeName(name));
+  /** 某对象条目的磁盘目录名：优先用清单里持久化的值，旧条目按旧布局推算。 */
+  private dirKeyOf(obj: ObjectEntry): string {
+    return obj.dir ?? encodeName(obj.name);
   }
 
-  private versionPath(name: string, file: string): string {
-    return join(this.objectDir(name), file);
+  private objectDir(obj: ObjectEntry): string {
+    return join(this.objectsRoot, this.dirKeyOf(obj));
+  }
+
+  private versionPathFor(obj: ObjectEntry, file: string): string {
+    return join(this.objectsRoot, this.dirKeyOf(obj), file);
+  }
+
+  /** 为新对象挑选不冲突的磁盘目录名。 */
+  private allocateObjectDir(name: string): string {
+    const base = objectDirKey(name);
+    let key = base;
+    let n = 1;
+    while (this.objectDirTaken(key, name)) {
+      key = `${base}~${n++}`;
+    }
+    return key;
+  }
+
+  /** 该目录名是否已被别的对象占用。 */
+  private objectDirTaken(dir: string, name: string): boolean {
+    for (const obj of Object.values(this.manifest.objects)) {
+      if (this.dirKeyOf(obj) === dir) return obj.name !== name;
+    }
+    return false;
+  }
+
+  /** 按对象名取清单条目（`__proto__` 等特殊名也按自有键处理）。 */
+  private objectEntry(name: string): ObjectEntry | undefined {
+    return ownValue(this.manifest.objects, encodeName(name));
   }
 
   /** 打开存储：加载清单、扫描目录、修复崩溃残留、重建配额账。 */
@@ -163,7 +198,7 @@ export class Store {
         if (parsed.version !== 1 || !parsed.uploads || !parsed.objects) {
           throw new Error('manifest 版本或结构不支持');
         }
-        store.manifest = parsed;
+        store.manifest = normalizeManifest(parsed);
       } finally {
         await fh.close();
       }
@@ -250,10 +285,16 @@ export class Store {
     await fsyncDir(this.uploadsRoot);
 
     // ---- 2. 扫描对象目录，续完删除回收 ----
+    // 清单键是名字编码，磁盘目录名可能是旧布局编码或 `h_<sha>`，按目录名反查。
+    const dirToObject = new Map<string, ObjectEntry>();
+    for (const obj of Object.values(this.manifest.objects)) {
+      dirToObject.set(this.dirKeyOf(obj), obj);
+    }
+
     const objectDirs = await readdir(this.objectsRoot).catch(() => [] as string[]);
-    for (const key of objectDirs) {
-      const obj = this.manifest.objects[key];
-      const dir = join(this.objectsRoot, key);
+    for (const dirKey of objectDirs) {
+      const dir = join(this.objectsRoot, dirKey);
+      const obj = dirToObject.get(dirKey);
       if (!obj) {
         // 清单无记录的孤儿对象：空间直接回收。
         await rm(dir, { recursive: true, force: true });
@@ -263,7 +304,7 @@ export class Store {
 
       const kept: VersionEntry[] = [];
       for (const v of obj.versions) {
-        const vPath = this.versionPath(obj.name, v.file);
+        const vPath = join(dir, v.file);
         let exists = true;
         try {
           await access(vPath);
@@ -284,9 +325,9 @@ export class Store {
 
       if (obj.versions.length === 0) {
         await rm(dir, { recursive: true, force: true });
-        delete this.manifest.objects[key];
+        deleteOwn(this.manifest.objects, encodeName(obj.name));
+        manifestChanged = true;
       }
-      manifestChanged = true;
     }
     await fsyncDir(this.objectsRoot);
 
@@ -313,7 +354,7 @@ export class Store {
 
   /** 续完 publishing 状态的上传：把数据文件就位并转为 published。 */
   private async recoverPublishing(entry: UploadEntry): Promise<void> {
-    const obj = this.manifest.objects[encodeName(entry.name)];
+    const obj = this.objectEntry(entry.name);
     const version = entry.version;
     if (!obj || version === undefined) {
       entry.state = 'active';
@@ -327,7 +368,8 @@ export class Store {
       return;
     }
 
-    const dest = this.versionPath(entry.name, vEntry.file);
+    const objectDir = this.objectDir(obj);
+    const dest = this.versionPathFor(obj, vEntry.file);
     const src = this.uploadDataPath(entry.uploadId);
     let destExists = true;
     try {
@@ -340,10 +382,10 @@ export class Store {
       await rmQuiet(src);
     } else {
       try {
-        await ensureDir(this.objectDir(entry.name));
+        await ensureDir(objectDir);
         // 数据目录与对象目录在同一数据根下，同盘 rename 为原子操作。
         await rename(src, dest);
-        await fsyncDir(this.objectDir(entry.name));
+        await fsyncDir(objectDir);
       } catch {
         // 源与目标都缺失：回滚该版本，上传回到 active（无数据则会在后续取消/失败）。
         obj.versions = obj.versions.filter((v) => v.version !== version);
@@ -382,7 +424,7 @@ export class Store {
     if (typeof name !== 'string' || name.length === 0 || name.includes('\0')) {
       throw badRequest('对象名非法');
     }
-    if (name.length > 255) throw badRequest('对象名过长（上限 255）');
+    if (name.length > 255) throw badRequest('对象名过长（上限 255 个字符）');
     if (!Number.isSafeInteger(declaredLength) || declaredLength < 0) {
       throw badRequest('declaredLength 必须是非负安全整数');
     }
@@ -598,10 +640,16 @@ export class Store {
         }
 
         const key = encodeName(entry.name);
-        let obj = this.manifest.objects[key];
+        let obj = this.objectEntry(entry.name);
         if (!obj) {
-          obj = { name: entry.name, nextVersion: 1, current: null, versions: [] };
-          this.manifest.objects[key] = obj;
+          obj = {
+            name: entry.name,
+            nextVersion: 1,
+            current: null,
+            versions: [],
+            dir: this.allocateObjectDir(entry.name),
+          };
+          defineOwn(this.manifest.objects, key, obj);
         }
 
         const version = obj.nextVersion++;
@@ -624,10 +672,11 @@ export class Store {
         await this.persistManifest();
 
         // 第二阶段：数据文件原地改名进入对象目录（不产生额外载荷副本，额度用满也能发布）。
-        const dest = this.versionPath(entry.name, file);
-        await ensureDir(this.objectDir(entry.name));
+        const objectDir = this.objectDir(obj);
+        const dest = this.versionPathFor(obj, file);
+        await ensureDir(objectDir);
         await rename(this.uploadDataPath(entry.uploadId), dest);
-        await fsyncDir(this.objectDir(entry.name));
+        await fsyncDir(objectDir);
 
         entry.state = 'published';
         await this.persistManifest();
@@ -671,8 +720,7 @@ export class Store {
    * 打开一次读取。version 缺省读当前版；每次读取从头到尾对应同一完整不可变版本。
    */
   async openRead(name: string, version?: number): Promise<ReadHandle> {
-    const key = encodeName(name);
-    const obj = this.manifest.objects[key];
+    const obj = this.objectEntry(name);
     if (!obj) throw notFound(`对象不存在：${name}`);
 
     const target = version ?? obj.current;
@@ -689,7 +737,7 @@ export class Store {
     }
     ref.refs++;
 
-    const path = this.versionPath(name, vEntry.file);
+    const path = this.versionPathFor(obj, vEntry.file);
     const stream = createReadStream(path);
     let released = false;
     const release = (): void => {
@@ -717,7 +765,7 @@ export class Store {
 
   /** 读引用归零后，若版本已标记删除则真正释放磁盘空间并更新配额。调用方须持有 manifestLock。 */
   private async finalizeDeletionIfNeeded(name: string, version: number): Promise<void> {
-    const obj = this.manifest.objects[encodeName(name)];
+    const obj = this.objectEntry(name);
     if (!obj) return;
     const idx = obj.versions.findIndex((v) => v.version === version);
     if (idx < 0) return;
@@ -726,15 +774,16 @@ export class Store {
     const refKey = readerKey(name, version);
     if (this.readers.has(refKey)) return;
 
-    await rmQuiet(this.versionPath(name, vEntry.file));
-    await fsyncDir(this.objectDir(name));
+    const objectDir = this.objectDir(obj);
+    await rmQuiet(this.versionPathFor(obj, vEntry.file));
+    await fsyncDir(objectDir);
     this.quota.removePayload(vEntry.size);
     obj.versions.splice(idx, 1);
     if (obj.current === version) obj.current = null;
 
     if (obj.versions.length === 0) {
-      await rm(this.objectDir(name), { recursive: true, force: true });
-      delete this.manifest.objects[encodeName(name)];
+      await rm(objectDir, { recursive: true, force: true });
+      deleteOwn(this.manifest.objects, encodeName(name));
     }
     await this.persistManifest();
   }
@@ -749,7 +798,7 @@ export class Store {
   ): Promise<{ name: string; version: number; state: 'released' | 'pending' }> {
     return this.nameLocks.get(name).run(() =>
       this.manifestLock.run(async () => {
-        const obj = this.manifest.objects[encodeName(name)];
+        const obj = this.objectEntry(name);
         if (!obj) throw notFound(`对象不存在：${name}`);
         const vEntry = obj.versions.find((v) => v.version === version);
         if (!vEntry) throw notFound(`版本不存在：${name}@${version}`);
@@ -774,7 +823,7 @@ export class Store {
 
   /** 对象信息：版本列表与当前版。 */
   getObjectInfo(name: string): { name: string; current: number | null; versions: Array<{ version: number; size: number; deleting: boolean }> } {
-    const obj = this.manifest.objects[encodeName(name)];
+    const obj = this.objectEntry(name);
     if (!obj) throw notFound(`对象不存在：${name}`);
     return {
       name,

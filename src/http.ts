@@ -73,6 +73,42 @@ function parseUploadId(value: string | undefined): string {
   return value;
 }
 
+/**
+ * 从原始请求路径中提取对象名。
+ *
+ * 不能用 `new URL(...).pathname`：标准 URL 解析会把 `/objects/.`、
+ * `/objects/%2E` 归一化为 `/objects/`，把 `/objects/..`、`/objects/%2E%2E`
+ * 归一化为 `/`，点段名字会丢失。这里在原始 `req.url`（去掉查询串）上匹配前缀：
+ * ```
+ * /objects/<encoded> -> 原名
+ * /objects/.        -> "."
+ * /objects/..       -> ".."
+ * /objects/ 或 /objects -> "."   （标准客户端归一化 `/objects/.` 后的形态）
+ * /                 -> ".."  （标准客户端归一化 `/objects/..` 后的形态）
+ * ```
+ * 非 URL 编码的字母数字名（如 `constructor`）与百分号编码（如长中文名）都经
+ * 一次 `decodeURIComponent` 还原为原名。
+ */
+function extractObjectName(rawPath: string, prefix: string): string | null {
+  if (rawPath === '/') return '..';
+  if (rawPath === prefix) return '.';
+  if (rawPath === `${prefix}/`) return '.';
+  if (rawPath.startsWith(`${prefix}/`)) {
+    try {
+      return decodeURIComponent(rawPath.slice(prefix.length + 1));
+    } catch {
+      throw new HttpError(400, '对象名不是合法的 URL 编码');
+    }
+  }
+  return null;
+}
+
+function rawPathOf(req: IncomingMessage): string {
+  const raw = req.url ?? '/';
+  const q = raw.indexOf('?');
+  return q < 0 ? raw : raw.slice(0, q);
+}
+
 export interface HttpServerHandle {
   server: Server;
   close: () => Promise<void>;
@@ -91,7 +127,8 @@ export function createHttpServer(store: Store): HttpServerHandle {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
-    const path = decodeURIComponent(url.pathname);
+    const rawPath = rawPathOf(req);
+    const path = url.pathname;
     const method = req.method ?? 'GET';
 
     // 健康检查 / 配额视图
@@ -150,69 +187,72 @@ export function createHttpServer(store: Store): HttpServerHandle {
       return;
     }
 
-    // 读当前版：GET /objects/<name>
-    m = /^\/objects\/(.+)$/.exec(path);
-    if (method === 'GET' && m) {
-      const name = m[1];
-      const versionParam = url.searchParams.get('version');
-      const version = versionParam === null ? undefined : requireNonNegInt(Number(versionParam), 'version');
-      const handle = await store.openRead(name, version);
-      res.writeHead(200, {
-        'content-type': 'application/octet-stream',
-        'content-length': handle.size,
-        'x-object-name': encodeURIComponent(handle.name),
-        'x-version': String(handle.version),
-        'x-content-sha256': handle.sha256,
-        etag: `"${handle.sha256}"`,
-      });
-      handle.stream.on('error', (err) => res.destroy(err));
-      handle.stream.pipe(res);
-      return;
-    }
-
-    // 仅用于测试：慢速读取，按固定间隔逐块推送，使读引用在请求期间稳定保持。
-    m = /^\/test\/slow-read\/(.+)$/.exec(path);
-    if (method === 'GET' && m) {
-      const name = m[1];
-      const versionParam = url.searchParams.get('version');
-      const version = versionParam === null ? undefined : requireNonNegInt(Number(versionParam), 'version');
-      const delayMs = Number(url.searchParams.get('delayMs') ?? '20');
-      const handle = await store.openRead(name, version);
-      res.writeHead(200, {
-        'content-type': 'application/octet-stream',
-        'content-length': handle.size,
-        'x-version': String(handle.version),
-      });
-      const source = handle.stream;
-      source.on('data', (chunk) => {
-        source.pause();
-        res.write(chunk, () => {
-          setTimeout(() => source.resume(), delayMs);
+    // 读当前版 / 指定版：GET /objects/<name>
+    if (method === 'GET') {
+      const name = extractObjectName(rawPath, '/objects');
+      if (name !== null) {
+        const versionParam = url.searchParams.get('version');
+        const version = versionParam === null ? undefined : requireNonNegInt(Number(versionParam), 'version');
+        const handle = await store.openRead(name, version);
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': handle.size,
+          'x-object-name': encodeURIComponent(handle.name),
+          'x-version': String(handle.version),
+          'x-content-sha256': handle.sha256,
+          etag: `"${handle.sha256}"`,
         });
-      });
-      source.on('error', (err) => res.destroy(err));
-      source.on('end', () => res.end());
-      res.on('close', () => source.destroy());
-      return;
+        handle.stream.on('error', (err) => res.destroy(err));
+        handle.stream.pipe(res);
+        return;
+      }
+
+      // 仅用于测试：慢速读取，按固定间隔逐块推送，使读引用在请求期间稳定保持。
+      const slowName = extractObjectName(rawPath, '/test/slow-read');
+      if (slowName !== null) {
+        const versionParam = url.searchParams.get('version');
+        const version = versionParam === null ? undefined : requireNonNegInt(Number(versionParam), 'version');
+        const delayMs = Number(url.searchParams.get('delayMs') ?? '20');
+        const handle = await store.openRead(slowName, version);
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': handle.size,
+          'x-version': String(handle.version),
+        });
+        const source = handle.stream;
+        source.on('data', (chunk) => {
+          source.pause();
+          res.write(chunk, () => {
+            setTimeout(() => source.resume(), delayMs);
+          });
+        });
+        source.on('error', (err) => res.destroy(err));
+        source.on('end', () => res.end());
+        res.on('close', () => source.destroy());
+        return;
+      }
     }
 
     // 版本信息
-    m = /^\/meta\/(.+)$/.exec(path);
-    if (method === 'GET' && m) {
-      sendJson(res, 200, store.getObjectInfo(m[1]));
-      return;
+    if (method === 'GET') {
+      const name = extractObjectName(rawPath, '/meta');
+      if (name !== null) {
+        sendJson(res, 200, store.getObjectInfo(name));
+        return;
+      }
     }
 
     // 删除旧版
-    m = /^\/meta\/(.+)$/.exec(path);
-    if (method === 'DELETE' && m) {
-      const name = m[1];
-      const rawVersion = url.searchParams.get('version');
-      if (rawVersion === null) throw new HttpError(400, '删除接口必须提供 version 查询参数');
-      const version = requireNonNegInt(rawVersion, 'version');
-      const result = await store.deleteVersion(name, version);
-      sendJson(res, 200, result);
-      return;
+    if (method === 'DELETE') {
+      const name = extractObjectName(rawPath, '/meta');
+      if (name !== null) {
+        const rawVersion = url.searchParams.get('version');
+        if (rawVersion === null) throw new HttpError(400, '删除接口必须提供 version 查询参数');
+        const version = requireNonNegInt(rawVersion, 'version');
+        const result = await store.deleteVersion(name, version);
+        sendJson(res, 200, result);
+        return;
+      }
     }
 
     sendJson(res, 404, { error: `没有这个接口：${method} ${path}`, status: 404 });
