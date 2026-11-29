@@ -115,7 +115,8 @@ export function createHttpServer(store: Store): HttpServerHandle {
     let m = /^\/uploads\/([^/]+)$/.exec(path);
     if (method === 'GET' && m) {
       const uploadId = parseUploadId(m[1]);
-      sendJson(res, 200, store.getUpload(uploadId));
+      const progress = await store.getUpload(uploadId);
+      sendJson(res, 200, progress);
       return;
     }
 
@@ -167,6 +168,13 @@ export function createHttpServer(store: Store): HttpServerHandle {
       });
       handle.stream.on('error', (err) => res.destroy(err));
       handle.stream.pipe(res);
+      return;
+    }
+
+    // 仅用于测试：等待全部恢复核验结束，便于在自动化测试中确定核验完成时点。
+    if (method === 'GET' && path === '/test/wait-recovery') {
+      await store.waitForRecoveryVerification();
+      sendJson(res, 200, { ok: true });
       return;
     }
 

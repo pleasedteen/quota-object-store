@@ -1,5 +1,9 @@
-/** 上传生命周期状态。 */
-export type UploadState = 'active' | 'publishing' | 'published' | 'canceled';
+/**
+ * 上传生命周期状态。
+ * verifying 仅出现在崩溃恢复后：片段 SHA-256 正在后台核验，
+ * 该上传的查询/续写/发布/取消都会等自身核验结束，其他上传与已发布版本不受影响。
+ */
+export type UploadState = 'active' | 'verifying' | 'publishing' | 'published' | 'canceled';
 
 /** 一个已确认片段。offset/length 永不重叠，按 offset 排序。 */
 export interface SegmentMeta {

@@ -96,10 +96,16 @@ interface ManagedChild {
   child: ChildProcess;
 }
 
-export async function spawnServerForDir(dataDir: string, quotaBytes: number, port = 0): Promise<ManagedChild> {
+export async function spawnServerForDir(
+  dataDir: string,
+  quotaBytes: number,
+  port = 0,
+  extraEnv: Record<string, string> = {},
+): Promise<ManagedChild> {
   const child = spawn(tsxBin, [entrypoint, '--port', String(port), '--data-dir', dataDir, '--quota-bytes', String(quotaBytes)], {
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
+    env: { ...process.env, ...extraEnv },
   });
   const logs: string[] = [];
   child.stderr.on('data', (d) => logs.push(d.toString()));

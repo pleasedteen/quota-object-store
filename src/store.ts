@@ -40,6 +40,21 @@ const UPLOADS_DIR = 'uploads';
 const OBJECTS_DIR = 'objects';
 const DATA_FILE = 'data';
 
+/**
+ * 恢复核验时每段的哈希缓冲：固定 64KiB，与单段大小无关。
+ * 任何片段都按该缓冲分块流式读取，核验的额外内存不随段大小增长。
+ */
+const VERIFY_BLOCK = 64 * 1024;
+
+/**
+ * 测试钩子：每个哈希块额外延迟（毫秒），用于稳定构造「慢核验」。
+ * 经环境变量 LOS_VERIFY_DELAY_MS 注入；生产不设置即恒为 0。
+ */
+const verifyDelayMs = (() => {
+  const n = Number(process.env.LOS_VERIFY_DELAY_MS ?? '0');
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 1000) : 0;
+})();
+
 function readerKey(name: string, version: number): string {
   return `${encodeName(name)}%23${version}`;
 }
@@ -116,6 +131,12 @@ export class Store {
   private readonly uploadLocks = new KeyedMutex();
   private readonly nameLocks = new KeyedMutex();
   private readonly readers = new Map<string, ReaderRef>();
+  /** 恢复后仍待后台核验的上传 id。 */
+  private readonly verifyPending = new Set<string>();
+  /** 单个上传的核验去重（单飞）：同一上传的核验全流程只跑一次。 */
+  private readonly verifyInFlight = new Map<string, Promise<void>>();
+  /** 核验后需要续完发布流程的上传 id（恢复前处于 publishing）。 */
+  private readonly publishingRecoveries = new Set<string>();
 
   private constructor(
     private readonly root: string,
@@ -173,16 +194,24 @@ export class Store {
     }
 
     await store.recover();
+    // 结构性恢复完成即返回：服务可立即启动，慢核验在后台逐上传进行，
+    // 不阻塞已发布版本读取、其他会话续传与新上传准入。
+    void store.runVerifySweep();
     return store;
   }
 
-  /** 崩溃恢复：扫描磁盘、续完发布/回收、重建配额。 */
+  /**
+   * 崩溃恢复（结构性，快速）：扫描磁盘、续完删除回收、把待核验上传标记为 verifying、
+   * 重建配额。不做任何 SHA-256 重算——大段慢核验全部留给后台，避免拖住服务启动。
+   */
   private async recover(): Promise<void> {
     let manifestChanged = false;
 
     // ---- 1. 扫描上传目录 ----
     const uploadDirs = await readdir(this.uploadsRoot).catch(() => [] as string[]);
+    const seen = new Set<string>();
     for (const id of uploadDirs) {
+      seen.add(id);
       const dir = this.uploadDir(id);
       const entry = this.manifest.uploads[id];
 
@@ -208,8 +237,8 @@ export class Store {
         continue;
       }
 
-      // active / publishing：清掉崩溃时写到一半的假脱机临时文件。
-      const files = await readdir(dir);
+      // active / publishing / verifying：清掉崩溃时写到一半的假脱机临时文件。
+      const files = await readdir(dir).catch(() => [] as string[]);
       for (const f of files) {
         if (f.startsWith('.spool-')) {
           await rmQuiet(join(dir, f));
@@ -217,35 +246,24 @@ export class Store {
         }
       }
 
-      // 依据数据文件校验已确认片段，损坏片段丢弃。
-      const dataPath = this.uploadDataPath(id);
-      const valid: SegmentMeta[] = [];
-      for (const seg of entry.segments) {
-        try {
-          const fh = await open(dataPath, 'r');
-          try {
-            const buf = Buffer.allocUnsafe(seg.length);
-            const res = await fh.read(buf, 0, seg.length, seg.offset);
-            if (res.bytesRead !== seg.length) continue;
-            const hasher = new Sha256();
-            hasher.update(buf);
-            if (hasher.digest() === seg.sha256) valid.push(seg);
-          } finally {
-            await fh.close();
-          }
-        } catch {
-          // 数据文件缺失等：片段视为无效。
-        }
-      }
-      if (valid.length !== entry.segments.length) manifestChanged = true;
-      entry.segments = valid;
-      const coverage = computeCoverage(entry.segments, entry.declaredLength);
-      entry.confirmedLength = coverage.confirmedLength;
-
       if (entry.state === 'publishing') {
-        await this.recoverPublishing(entry);
-        manifestChanged = true;
+        // 发布续完必须等片段核验结论（数据可能损坏），先登记、核验后处理。
+        this.publishingRecoveries.add(id);
       }
+      // 片段 SHA-256 一律延后核验：声明长度先完整保留额度。
+      entry.state = 'verifying';
+      this.verifyPending.add(id);
+      manifestChanged = true;
+    }
+
+    // 清单有记录但磁盘目录已缺失的上传：同样进入核验，核验时全部片段判失，
+    // 结论与「数据文件整体丢失」一致，客户可按进度补传缺失部分。
+    for (const [id, entry] of Object.entries(this.manifest.uploads)) {
+      if (seen.has(id) || entry.state === 'canceled' || entry.state === 'published') continue;
+      if (entry.state === 'publishing') this.publishingRecoveries.add(id);
+      entry.state = 'verifying';
+      this.verifyPending.add(id);
+      manifestChanged = true;
     }
     await fsyncDir(this.uploadsRoot);
 
@@ -278,7 +296,13 @@ export class Store {
           manifestChanged = true;
           continue;
         }
-        kept.push(v);
+        // 若该版本属于待核验的 publishing 上传，其去留给核验后的发布续完决定，
+        // 这里先保留，避免把崩溃窗口里分配的版本误删。
+        const ownedByPendingPublish = [...this.publishingRecoveries].some((pid) => {
+          const e = this.manifest.uploads[pid];
+          return !!e && e.version === v.version && encodeName(e.name) === key;
+        });
+        if (!ownedByPendingPublish) kept.push(v);
       }
       obj.versions = kept;
 
@@ -296,34 +320,188 @@ export class Store {
     this.quota.tempCopy = 0;
 
     for (const entry of Object.values(this.manifest.uploads)) {
-      if (entry.state === 'active' || entry.state === 'publishing') {
-        const { totalWritten } = computeCoverage(entry.segments, entry.declaredLength);
-        this.quota.payload += totalWritten;
-        this.quota.reserved += entry.declaredLength - totalWritten;
+      if (entry.state === 'active' || entry.state === 'publishing' || entry.state === 'verifying') {
+        if (entry.state === 'verifying') {
+          // 待核验上传：恢复前后都按声明长度完整保留额度，
+          // 不预先把任何片段计入 payload；核验后再按结论转账或释放。
+          this.quota.reserved += entry.declaredLength;
+        } else {
+          const { totalWritten } = computeCoverage(entry.segments, entry.declaredLength);
+          this.quota.payload += totalWritten;
+          this.quota.reserved += entry.declaredLength - totalWritten;
+        }
       }
     }
     for (const obj of Object.values(this.manifest.objects)) {
       for (const v of obj.versions) {
-        if (!v.deleting) this.quota.payload += v.size;
+        if (v.deleting) continue;
+        // 待续完发布的版本其载荷已计入对应上传的声明长度预留，不能重复计 payload。
+        const ownedByPendingPublish = [...this.publishingRecoveries].some((pid) => {
+          const e = this.manifest.uploads[pid];
+          return !!e && e.version === v.version && encodeName(e.name) === encodeName(obj.name);
+        });
+        if (!ownedByPendingPublish) this.quota.payload += v.size;
       }
     }
 
     if (manifestChanged) await this.persistManifest();
   }
 
-  /** 续完 publishing 状态的上传：把数据文件就位并转为 published。 */
+  /**
+   * 后台核验扫描：按上传逐个核验。扫描循环本身可能被某个慢核验占住，
+   * 但客户请求访问任一上传时会按需启动该上传的核验（单飞去重），
+   * 因此旧会话的大段慢核验不会阻塞其他会话的续传。
+   */
+  private async runVerifySweep(): Promise<void> {
+    while (this.verifyPending.size > 0) {
+      const id = this.verifyPending.values().next().value as string | undefined;
+      if (id === undefined) break;
+      try {
+        await this.startVerification(id);
+      } catch {
+        // 瞬时 IO 失败：稍后重试，避免单个上传卡死整个扫描。
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
+
+  /** 确保某个上传的核验已完成；核验中则等其结束（单飞，不重复核验）。 */
+  private async ensureVerified(uploadId: string): Promise<void> {
+    const entry = this.manifest.uploads[uploadId];
+    if (!entry || entry.state !== 'verifying') return;
+    await this.startVerification(uploadId);
+  }
+
+  private startVerification(uploadId: string): Promise<void> {
+    const existing = this.verifyInFlight.get(uploadId);
+    if (existing) return existing;
+    const task = this.verifyUpload(uploadId)
+      .catch(() => {
+        // 核验过程中出现瞬时错误：重新挂回待办，后续请求或后台扫描会重试。
+        this.verifyPending.add(uploadId);
+      })
+      .finally(() => {
+        this.verifyInFlight.delete(uploadId);
+      });
+    this.verifyInFlight.set(uploadId, task);
+    this.verifyPending.delete(uploadId);
+    return task;
+  }
+
+  /**
+   * 核验单个上传的全部片段。
+   * 哈希按固定 64KiB 块流式读取数据文件，缓冲大小与单段大小无关。
+   * 损坏/截断只撤销受影响片段的确认，其余完好片段（含乱序片段）原样保留；
+   * 配额按核验结论调整，进度以核验结果为准。
+   */
+  private async verifyUpload(uploadId: string): Promise<void> {
+    const entry = this.manifest.uploads[uploadId];
+    if (!entry || entry.state !== 'verifying') return;
+
+    const dataPath = this.uploadDataPath(uploadId);
+    const valid: SegmentMeta[] = [];
+    for (const seg of entry.segments) {
+      if (await this.segmentIntact(dataPath, seg)) valid.push(seg);
+    }
+    const coverage = computeCoverage(valid, entry.declaredLength);
+
+    await this.manifestLock.run(async () => {
+      const latest = this.manifest.uploads[uploadId];
+      if (!latest || latest.state !== 'verifying') return;
+
+      latest.segments = valid;
+      latest.confirmedLength = coverage.confirmedLength;
+
+      // 待核验期间整份声明长度都在 reserved。先把整份预留冲掉，再按结论重建：
+      // 重新全额预留（总额度占用不变），再把核验完好的字节转入 payload；
+      // 损坏/截断字节留在 reserved，待客户补传时再转为载荷。
+      this.quota.reverifyDrop(latest.declaredLength);
+      this.quota.grant(latest.declaredLength);
+      this.quota.advance(coverage.totalWritten);
+
+      if (this.publishingRecoveries.has(uploadId)) {
+        this.publishingRecoveries.delete(uploadId);
+        await this.recoverPublishing(latest);
+      } else {
+        latest.state = 'active';
+      }
+      await this.persistManifest();
+    });
+  }
+
+  /**
+   * 流式核验单个片段：固定块缓冲读取 [offset, offset+length) 并增量哈希，
+   * 额外内存恒为 VERIFY_BLOCK，不随片段长度增长。
+   */
+  private async segmentIntact(dataPath: string, seg: SegmentMeta): Promise<boolean> {
+    let fh;
+    try {
+      fh = await open(dataPath, 'r');
+    } catch {
+      return false; // 数据文件缺失：片段视为无效。
+    }
+    try {
+      const hasher = new Sha256();
+      const buf = Buffer.allocUnsafe(VERIFY_BLOCK);
+      let remaining = seg.length;
+      let position = seg.offset;
+      while (remaining > 0) {
+        const want = Math.min(buf.length, remaining);
+        const res = await fh.read(buf, 0, want, position);
+        if (res.bytesRead === 0) return false; // 截断：文件比声明短。
+        hasher.update(buf.subarray(0, res.bytesRead));
+        if (verifyDelayMs > 0) await new Promise((r) => setTimeout(r, verifyDelayMs));
+        remaining -= res.bytesRead;
+        position += res.bytesRead;
+      }
+      return hasher.digest() === seg.sha256;
+    } catch {
+      return false;
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+  }
+
+  /** 仅供测试/诊断：等待全部恢复核验（含发布续完）结束。 */
+  async waitForRecoveryVerification(): Promise<void> {
+    for (;;) {
+      const inFlight = [...this.verifyInFlight.values()];
+      if (this.verifyPending.size === 0 && inFlight.length === 0) return;
+      await Promise.all(inFlight).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  /**
+   * 续完 publishing 状态的上传：核验通过且数据完整则把数据文件就位并转为 published；
+   * 核验发现损坏/截断导致不完整时，回滚版本分配并退回 active，等待补传后重新发布。
+   * 调用方须持有 manifestLock。
+   */
   private async recoverPublishing(entry: UploadEntry): Promise<void> {
-    const obj = this.manifest.objects[encodeName(entry.name)];
+    const key = encodeName(entry.name);
+    const obj = this.manifest.objects[key];
     const version = entry.version;
-    if (!obj || version === undefined) {
+    const rollback = async (): Promise<void> => {
+      if (obj) {
+        obj.versions = obj.versions.filter((v) => v.version !== version);
+        if (obj.current === version) obj.current = null;
+        if (obj.versions.length === 0) {
+          await rm(this.objectDir(entry.name), { recursive: true, force: true });
+          delete this.manifest.objects[key];
+        }
+      }
       entry.state = 'active';
       entry.version = undefined;
+    };
+
+    const coverage = computeCoverage(entry.segments, entry.declaredLength);
+    if (!obj || version === undefined || coverage.totalWritten !== entry.declaredLength) {
+      await rollback();
       return;
     }
     const vEntry = obj.versions.find((v) => v.version === version);
     if (!vEntry) {
-      entry.state = 'active';
-      entry.version = undefined;
+      await rollback();
       return;
     }
 
@@ -345,14 +523,16 @@ export class Store {
         await rename(src, dest);
         await fsyncDir(this.objectDir(entry.name));
       } catch {
-        // 源与目标都缺失：回滚该版本，上传回到 active（无数据则会在后续取消/失败）。
-        obj.versions = obj.versions.filter((v) => v.version !== version);
-        if (obj.current === version) obj.current = null;
-        entry.state = 'active';
-        entry.version = undefined;
+        // 源与目标都缺失：回滚该版本，上传回到 active（无数据则补传后再发布）。
+        await rollback();
         return;
       }
     }
+
+    // 发布续完成功：上传的声明长度此前全部留在 reserved，
+    // 数据已就位为不可变版本，整体转入 payload（与正常发布后配额形态一致）。
+    this.quota.reverifyDrop(entry.declaredLength);
+    this.quota.payload += entry.declaredLength;
 
     entry.state = 'published';
     await rm(this.uploadDir(entry.uploadId), { recursive: true, force: true });
@@ -422,8 +602,12 @@ export class Store {
     });
   }
 
-  /** 查询已确认进度。 */
-  getUpload(uploadId: string): {
+  /**
+   * 查询已确认进度。
+   * 恢复后的待核验上传先等自身核验结束，返回的进度/状态以核验结果为准；
+   * 只等该上传自身，不被其他上传的慢核验阻塞。
+   */
+  async getUpload(uploadId: string): Promise<{
     uploadId: string;
     name: string;
     declaredLength: number;
@@ -432,8 +616,9 @@ export class Store {
     state: string;
     segments: SegmentMeta[];
     version?: number;
-  } {
+  }> {
     const entry = this.requireEntry(uploadId);
+    await this.ensureVerified(uploadId);
     const { totalWritten } = computeCoverage(entry.segments, entry.declaredLength);
     return {
       uploadId: entry.uploadId,
@@ -464,10 +649,13 @@ export class Store {
     }
 
     const entry = this.requireEntry(uploadId);
+    // 待核验上传：续写以核验结果为准，先等自身核验（不被其他上传阻塞）。
+    await this.ensureVerified(uploadId);
     return this.uploadLocks.get(uploadId).run(async () => {
       if (entry.state === 'published') throw conflict('上传已发布，不能再写入');
       if (entry.state === 'canceled') throw conflict('上传已取消');
       if (entry.state === 'publishing') throw conflict('上传正在发布中');
+      if (entry.state === 'verifying') throw conflict('上传正在恢复核验中');
 
       const dir = this.uploadDir(entry.uploadId);
       const spoolPath = join(dir, `.spool-${offset}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
@@ -582,6 +770,8 @@ export class Store {
    */
   async publish(uploadId: string): Promise<{ uploadId: string; version: number; republished: boolean }> {
     const entry = this.requireEntry(uploadId);
+    // 待核验上传：发布以核验结果为准，先等自身核验结束。
+    await this.ensureVerified(uploadId);
     return this.nameLocks.get(entry.name).run(() =>
       this.manifestLock.run(async () => {
         if (entry.state === 'published' && entry.version !== undefined) {
@@ -589,6 +779,7 @@ export class Store {
         }
         if (entry.state === 'canceled') throw conflict('上传已取消，不能发布');
         if (entry.state === 'publishing') throw conflict('上传正在发布中');
+        if (entry.state === 'verifying') throw conflict('上传正在恢复核验中');
 
         const coverage = computeCoverage(entry.segments, entry.declaredLength);
         if (coverage.totalWritten !== entry.declaredLength || entry.confirmedLength !== entry.declaredLength) {
@@ -643,6 +834,8 @@ export class Store {
   /** 取消未完成上传：回收载荷与剩余预留（幂等）。 */
   async cancel(uploadId: string): Promise<{ uploadId: string; canceled: boolean }> {
     const entry = this.requireEntry(uploadId);
+    // 待核验上传：取消也以核验结论为准，先等自身核验，再按正常流程回收。
+    await this.ensureVerified(uploadId);
     return this.uploadLocks.get(uploadId).run(() =>
       this.manifestLock.run(async () => {
         if (entry.state === 'canceled') {
@@ -669,6 +862,7 @@ export class Store {
 
   /**
    * 打开一次读取。version 缺省读当前版；每次读取从头到尾对应同一完整不可变版本。
+   * 读取只依赖已发布的不可变版本文件，恢复核验在后台进行，不影响任何读取。
    */
   async openRead(name: string, version?: number): Promise<ReadHandle> {
     const key = encodeName(name);

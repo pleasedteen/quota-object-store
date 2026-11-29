@@ -89,6 +89,16 @@ export class Quota {
     this.tempCopy -= bytes;
   }
 
+  /**
+   * 恢复核验发现损坏/截断片段后：这些字节此前按声明长度保留在 reserved 中，
+   * 核验确认它们不是有效载荷，故从预留中扣除；待客户补传时再重新转为载荷。
+   */
+  reverifyDrop(bytes: number): void {
+    if (bytes < 0) throw new Error('reverifyDrop 差值不能为负');
+    if (bytes > this.reserved) throw new Error('预留不足，配额账不一致');
+    this.reserved -= bytes;
+  }
+
   /** 版本删除且磁盘空间真正释放后，回收其载荷。 */
   removePayload(bytes: number): void {
     if (bytes > this.payload) throw new Error('载荷账不足');
